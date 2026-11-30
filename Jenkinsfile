@@ -1,4 +1,6 @@
-// Création d'un vCluster depuis un formulaire Jenkins ("Build with Parameters")
+// Création d'un vCluster.
+// Valeurs lues dans un fichier .properties du dépôt ; chaque champ rempli dans
+// « Build with Parameters » remplace la valeur du fichier pour ce build.
 pipeline {
   agent {
     kubernetes {
@@ -18,16 +20,17 @@ spec:
   }
 
   parameters {
-    string(name: 'VC_NAME',        defaultValue: '',        description: 'Nom du vCluster (minuscules, chiffres, tirets, 30 caractères max)')
-    choice(name: 'ENV_TYPE',       choices: ['dev', 'prod'], description: 'dev = stockage 1 réplica, prod = 3 réplicas')
-    choice(name: 'CP_REPLICAS',    choices: ['1', '3'],      description: 'Nombre de control planes (3 = haute disponibilité)')
-    string(name: 'CPU_REQUEST',    defaultValue: '1',       description: 'CPU garanti pour les applications (cœurs)')
-    string(name: 'CPU_MAX',        defaultValue: '2',       description: 'CPU maximum pour les applications (cœurs)')
-    string(name: 'RAM_REQUEST_GI', defaultValue: '1',       description: 'RAM garantie pour les applications (Gi)')
-    string(name: 'RAM_MAX_GI',     defaultValue: '2',       description: 'RAM maximum pour les applications (Gi)')
-    string(name: 'STORAGE_GI',     defaultValue: '10',      description: 'Stockage total pour les applications (Gi)')
-    string(name: 'MAX_PODS',       defaultValue: '10',      description: 'Nombre maximum de pods applicatifs')
-    string(name: 'K8S_VERSION',    defaultValue: 'v1.30.4', description: 'Version Kubernetes du vCluster')
+    string(name: 'CONFIG_FILE',    defaultValue: 'config/vcluster.properties', description: 'Fichier de configuration (chemin dans le dépôt)')
+    string(name: 'VC_NAME',        defaultValue: '', description: 'Vide = valeur du fichier. Nom du vCluster (minuscules, chiffres, tirets)')
+    choice(name: 'ENV_TYPE',       choices: ['', 'dev', 'prod'], description: 'Vide = valeur du fichier. dev = 1 réplica, prod = 3 réplicas')
+    choice(name: 'CP_REPLICAS',    choices: ['', '1', '3'],      description: 'Vide = valeur du fichier. 3 = haute disponibilité')
+    string(name: 'CPU_REQUEST',    defaultValue: '', description: 'Vide = valeur du fichier. CPU garanti (cœurs)')
+    string(name: 'CPU_MAX',        defaultValue: '', description: 'Vide = valeur du fichier. CPU maximum (cœurs)')
+    string(name: 'RAM_REQUEST_GI', defaultValue: '', description: 'Vide = valeur du fichier. RAM garantie (Gi)')
+    string(name: 'RAM_MAX_GI',     defaultValue: '', description: 'Vide = valeur du fichier. RAM maximum (Gi)')
+    string(name: 'STORAGE_GI',     defaultValue: '', description: 'Vide = valeur du fichier. Stockage total (Gi)')
+    string(name: 'MAX_PODS',       defaultValue: '', description: 'Vide = valeur du fichier. Nombre maximum de pods')
+    string(name: 'K8S_VERSION',    defaultValue: '', description: 'Vide = valeur du fichier. Version Kubernetes')
   }
 
   environment {
@@ -41,13 +44,41 @@ spec:
   }
 
   stages {
-    stage('Vérifier') {
+    stage('Configuration') {
       steps {
         script {
-          if (!params.VC_NAME?.trim()) {
-            error('Le nom du vCluster est obligatoire (Build with Parameters).')
+          def cles = ['VC_NAME', 'ENV_TYPE', 'CP_REPLICAS', 'CPU_REQUEST', 'CPU_MAX',
+                      'RAM_REQUEST_GI', 'RAM_MAX_GI', 'STORAGE_GI', 'MAX_PODS', 'K8S_VERSION']
+          def config = params.CONFIG_FILE?.trim() ?: 'config/vcluster.properties'
+          if (!fileExists(config)) {
+            error("Fichier de configuration introuvable dans le dépôt : ${config}")
           }
-          currentBuild.description = "vCluster ${params.VC_NAME} (${params.ENV_TYPE})"
+
+          // lecture du fichier : lignes « CLE=valeur », commentaires # ignorés
+          def fichier = [:]
+          readFile(config).tokenize('\n').each { ligne ->
+            def l = ligne.trim()
+            if (l && !l.startsWith('#') && l.contains('=')) {
+              def i = l.indexOf('=')
+              fichier[l.substring(0, i).trim()] = l.substring(i + 1).trim()
+            }
+          }
+
+          // fusion : le formulaire l'emporte, sinon le fichier
+          def lignes = []
+          def resume = []
+          cles.each { k ->
+            def v = params[k]?.toString()?.trim()
+            def source = 'formulaire'
+            if (!v) { v = fichier[k]; source = config }
+            if (!v) { error("Valeur manquante pour ${k} (ni dans le formulaire, ni dans ${config})") }
+            if (!v.matches('[A-Za-z0-9._-]+')) { error("Valeur invalide pour ${k} : '${v}'") }
+            lignes << "export ${k}='${v}'"
+            resume << "  ${k} = ${v}   (${source})"
+          }
+          writeFile file: 'clusters/build.env', text: lignes.join('\n') + '\n'
+          echo "Configuration retenue :\n" + resume.join('\n')
+          currentBuild.description = "vCluster ${lignes[0].tokenize('=')[1].replace("'", '')}"
         }
       }
     }
@@ -72,6 +103,7 @@ spec:
       steps {
         sh '''
           set -e
+          . clusters/build.env
           ansible-playbook create-vcluster.yml \
             -e vc_name="$VC_NAME" \
             -e env_type="$ENV_TYPE" \
@@ -92,6 +124,7 @@ spec:
       steps {
         sh '''
           set -e
+          . clusters/build.env
           NS="vcluster-${VC_NAME}"
           PORT=$(kubectl -n "$NS" get svc "$VC_NAME" -o jsonpath='{.spec.ports[?(@.name=="https")].nodePort}')
           test -n "$PORT" || { echo "Le service du vCluster n'est pas en NodePort"; exit 1; }
@@ -105,7 +138,7 @@ spec:
 
   post {
     always {
-      archiveArtifacts artifacts: 'clusters/*.yaml', excludes: 'clusters/kubeconfig-*', allowEmptyArchive: true
+      archiveArtifacts artifacts: 'clusters/*.yaml, clusters/build.env', excludes: 'clusters/kubeconfig-*', allowEmptyArchive: true
     }
     success {
       archiveArtifacts artifacts: 'clusters/kubeconfig-*.yaml'
