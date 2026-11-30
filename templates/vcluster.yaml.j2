@@ -11,6 +11,12 @@ controlPlane:
       enabled: true
       image:
         tag: {{ k8s_version }}
+  service:
+    spec:
+      type: NodePort           # API du vCluster joignable sur <IP d'un nœud>:<port>
+  proxy:
+    extraSANs:                 # IP inscrite dans le certificat de l'API (sinon kubectl refuse)
+      - 192.168.1.53
 
 {% if cp_replicas | int > 1 %}
   backingStore:              # HA : etcd embarqué obligatoire
@@ -62,7 +68,7 @@ policies:
       requests.storage: {{ quota_storage_gi }}Gi
       persistentvolumeclaims: "{{ quota_pvcs }}"
       count/pods: "{{ quota_pods }}"
-      services.nodeports: "0"
+      services.nodeports: "2"           # réservés à l'API du vCluster (ports https + kubelet)
       services.loadbalancers: "0"
 
   limitRange:
