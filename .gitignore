@@ -2,3 +2,5 @@ clusters/
 *.bak
 *.bak[0-9]*
 test-2.yaml
+kubeconfig*
+*.avant-*
